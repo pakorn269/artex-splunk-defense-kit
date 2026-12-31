@@ -1,0 +1,31 @@
+## ARTEX & Agentic AI Defense Kit — Linux auditd Process Execution Rules
+## Deploy to: /etc/audit/rules.d/50-web-exec.rules
+## Apply with: sudo augenrules --load && sudo auditctl -l
+##
+## Credit & Reference: Adapted from the web_exec / user_exec pattern documented
+## in papa-anniekey/artex__x_splunk (MIT License), expanded for production
+## Debian/Ubuntu, RHEL/Rocky/Alma, SUSE, Nginx, and distroless container UIDs.
+##
+## Adjust UIDs below to match your host (`id www-data`, `id nginx`, `id apache`).
+
+## --- 1. Web Runtime Process Execution (Confirmed RCE / Webshell Signal) ---
+
+## Debian / Ubuntu Apache & Nginx (www-data = uid 33)
+-a always,exit -F arch=b64 -S execve,execveat -F uid=33 -k web_exec
+-a always,exit -F arch=b32 -S execve,execveat -F uid=33 -k web_exec
+
+## RHEL / Rocky / Alma / CentOS Apache (apache = uid 48)
+-a always,exit -F arch=b64 -S execve,execveat -F uid=48 -k web_exec
+-a always,exit -F arch=b32 -S execve,execveat -F uid=48 -k web_exec
+
+## Official Nginx / Container Runtime non-root UIDs (adjust if nginx uses 998/999)
+-a always,exit -F arch=b64 -S execve,execveat -F uid=101 -k web_exec
+-a always,exit -F arch=b32 -S execve,execveat -F uid=101 -k web_exec
+
+## Distroless / Rootless Container "nonroot" UID (e.g., Node/Go/Python pods = 65532)
+-a always,exit -F arch=b64 -S execve,execveat -F uid=65532 -k web_exec
+-a always,exit -F arch=b32 -S execve,execveat -F uid=65532 -k web_exec
+
+## --- 2. Interactive User Command Execution (Post-Exploitation & Sudo Audit) ---
+-a always,exit -F arch=b64 -S execve,execveat -F auid>=1000 -F auid!=4294967295 -k user_exec
+-a always,exit -F arch=b32 -S execve,execveat -F auid>=1000 -F auid!=4294967295 -k user_exec

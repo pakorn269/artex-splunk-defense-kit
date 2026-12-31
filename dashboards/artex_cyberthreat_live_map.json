@@ -1,0 +1,1182 @@
+{
+  "title": "Cyberthreat Live Map — ARTEX & Agentic AI Threat Monitoring",
+  "description": "Open-source Splunk Dashboard Studio (v2) threat monitoring and live cyberthreat map for ARTEX and agentic AI offensive frameworks. Correlates Edge WAF, Origin Web behavioral recon, Kubernetes Ingress, DNS OAST/SSRF callbacks, EDR/NGFW alerts, and Linux auditd execution telemetry using configurable macros.",
+  "inputs": {
+    "input_time_range": {
+      "type": "input.timerange",
+      "title": "Time Window",
+      "options": {
+        "token": "global_time",
+        "defaultValue": "-24h@h,now"
+      }
+    },
+    "input_app": {
+      "type": "input.text",
+      "title": "Target App / Host / Domain (*)",
+      "options": {
+        "token": "app_filter",
+        "defaultValue": "*"
+      }
+    },
+    "input_source": {
+      "type": "input.text",
+      "title": "Source IP (*)",
+      "options": {
+        "token": "source_filter",
+        "defaultValue": "*"
+      }
+    },
+    "input_waf_mode": {
+      "type": "input.dropdown",
+      "title": "WAF Enforcement",
+      "options": {
+        "token": "waf_mode",
+        "defaultValue": "ALL",
+        "items": [
+          {
+            "label": "All Modes (Passive + Blocked)",
+            "value": "ALL"
+          },
+          {
+            "label": "Passive / Reported Only",
+            "value": "PASSIVE"
+          },
+          {
+            "label": "Blocked Only",
+            "value": "BLOCKED"
+          }
+        ]
+      }
+    }
+  },
+  "defaults": {
+    "tokens": {
+      "default": {
+        "global_time": {
+          "value": "-24h@h,now"
+        },
+        "global_time.earliest": {
+          "value": "-24h@h"
+        },
+        "global_time.latest": {
+          "value": "now"
+        },
+        "app_filter": {
+          "value": "*"
+        },
+        "source_filter": {
+          "value": "*"
+        },
+        "waf_mode": {
+          "value": "ALL"
+        }
+      }
+    },
+    "dataSources": {
+      "ds.search": {
+        "options": {
+          "cancelJobsOnFocusLoss": true
+        }
+      }
+    }
+  },
+  "dataSources": {
+    "ds_geo_events_base": {
+      "type": "ds.search",
+      "name": "Global Cyberthreat Geolocation Base (WAF + Origin Web + K8s Ingress)",
+      "options": {
+        "query": "(`artex_waf_base` violationType IN (\"SQL Injection\",\"Large File Upload\",\"URL Access Violation\",\"Remote File Inclusion\",\"Cross Site Scripting\",\"Code Injection\",\"Path Traversal\",\"Fingerprinting\",\"Predictable Resource Location\",\"Evasion\",\"Rate Limiting\")) OR (`artex_web_base` (\"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"retest-verification\" OR \"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\" OR \"feroxbuster\" OR \"\\\" 404 \" OR \"\\\" 500 \" OR \"\\\" 502 \" OR \"\\\" 503 \")) OR (`artex_k8s_base` (\"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"retest-verification\" OR \"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\" OR \"feroxbuster\" OR \"\\\"status\\\":404\" OR \"\\\"status\\\":500\" OR \"\\\"status\\\":502\" OR \"\\\"status\\\":503\"))\n| fields _time index host sourcetype sourceIp applicationName violationType action passive clientip c_ip remote_addr x_forwarded_for domain _raw\n| rex field=_raw \"^(?:\\d{1,3}(?:\\.\\d{1,3}){3}\\s+\\d+\\s+)?(?<r_ip>\\d{1,3}(?:\\.\\d{1,3}){3})(?:,\\s*\\d{1,3}(?:\\.\\d{1,3}){3})*\\s\"\n| eval waf_ip=if(isnotnull(sourceIp), mvindex(sourceIp,0), null()), k8s_ip=if(isnotnull(x_forwarded_for) OR isnotnull(remote_addr), coalesce(if(match(x_forwarded_for,\"^\\d{1,3}(?:\\.\\d{1,3}){3}\"), replace(x_forwarded_for,\",.*$\",\"\"), null()), remote_addr), null()), SourceIP=coalesce(waf_ip, k8s_ip, r_ip, clientip, c_ip, \"-\"), Target=coalesce(mvindex(applicationName,0), domain, host, \"-\"), Mode=if(isnotnull(violationType), if(lower(tostring(mvindex(passive,0)))=\"true\" OR mvindex(action,0)=\"Reported\" OR mvindex(action,0)=\"Modified\",\"PASSIVE\",\"BLOCKED\"), \"BYPASS\"), ThreatCategory=case(isnull(violationType),\"Agentic_WAF_Bypass\", mvindex(violationType,0)=\"SQL Injection\",\"SQL_Injection\", mvindex(violationType,0) IN (\"Large File Upload\",\"Remote File Inclusion\"),\"File_Upload_RFI\", mvindex(violationType,0) IN (\"Code Injection\",\"Path Traversal\",\"Cross Site Scripting\"),\"Code_Path_XSS\", mvindex(violationType,0)=\"URL Access Violation\",\"URL_Access\", true(),\"Recon_RateLimit_Evasion\"), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$)), mode_req=upper(trim($waf_mode|s$))\n| where SourceIP!=\"-\" AND NOT match(SourceIP,\"^(172\\.(?:1[6-9]|2\\d|3[01])\\.|10\\.|192\\.168\\.|127\\.)\") AND (app_req=\"*\" OR like(lower(Target),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\"))) AND (mode_req=\"ALL\" OR Mode=mode_req OR Mode=\"BYPASS\")\n| stats count AS Events BY SourceIP ThreatCategory\n| where ThreatCategory!=\"Agentic_WAF_Bypass\" OR Events>=25\n| iplocation SourceIP\n| where isnotnull(lat) AND isnotnull(lon)",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_live_threat_map": {
+      "type": "ds.chain",
+      "name": "Cyberthreat Live Map Bubbles (geostats)",
+      "options": {
+        "extend": "ds_geo_events_base",
+        "query": "| geostats latfield=lat longfield=lon maxzoomlevel=18 globallimit=8 sum(Events) BY ThreatCategory"
+      }
+    },
+    "ds_country_choropleth": {
+      "type": "ds.chain",
+      "name": "Global Threat Intensity by Country",
+      "options": {
+        "extend": "ds_geo_events_base",
+        "query": "| where isnotnull(Country) AND Country!=\"\"\n| stats sum(Events) AS Attacks BY Country\n| sort 0 - Attacks"
+      }
+    },
+    "ds_kpi_geo_countries": {
+      "type": "ds.chain",
+      "name": "KPI — Distinct Attacking Countries",
+      "options": {
+        "extend": "ds_geo_events_base",
+        "query": "| where isnotnull(Country) AND Country!=\"\"\n| stats dc(Country) AS OriginCountries\n| fillnull value=0 OriginCountries"
+      }
+    },
+    "ds_live_threat_feed": {
+      "type": "ds.search",
+      "name": "Live Threat Stream — Latest High-Risk & Agentic Events",
+      "options": {
+        "query": "(`artex_waf_base` violationType IN (\"SQL Injection\",\"Large File Upload\",\"Remote File Inclusion\",\"Code Injection\",\"Path Traversal\",\"Cross Site Scripting\",\"Fingerprinting\",\"Evasion\")) OR (`artex_web_base` (\"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"retest-verification\" OR \"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\")) OR (`artex_k8s_base` (\"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"retest-verification\" OR \"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\"))\n| head 400\n| fields _time index host sourceIp applicationName violationType action passive clientip c_ip remote_addr x_forwarded_for domain http_user_agent _raw\n| rex field=_raw \"^(?:\\d{1,3}(?:\\.\\d{1,3}){3}\\s+\\d+\\s+)?(?<r_ip>\\d{1,3}(?:\\.\\d{1,3}){3})(?:,\\s*\\d{1,3}(?:\\.\\d{1,3}){3})*\\s\"\n| rex field=_raw \"\\\"(?<r_method>[A-Z]+)\\s+(?<r_uri>\\S+)\\s+HTTP/[\\d.]+\\\"\\s+(?<r_status>\\d{3})(?:\\s+\\d+)?\\s+\\\"[^\\\"]*\\\"\\s+\\\"(?<r_ua>[^\\\"]*)\\\"\"\n| eval waf_ip=if(isnotnull(sourceIp), mvindex(sourceIp,0), null()), k8s_ip=if(isnotnull(x_forwarded_for) OR isnotnull(remote_addr), coalesce(if(match(x_forwarded_for,\"^\\d{1,3}(?:\\.\\d{1,3}){3}\"), replace(x_forwarded_for,\",.*$\",\"\"), null()), remote_addr), null()), SourceIP=coalesce(waf_ip, k8s_ip, r_ip, clientip, c_ip, \"-\"), Target=coalesce(mvindex(applicationName,0), domain, host, \"-\"), Vector=case(isnotnull(violationType), mvindex(violationType,0), match(coalesce(http_user_agent,r_ua,\"\"),\"(?i)retest-verification\"),\"ARTEX Retest UA\", match(coalesce(http_user_agent,r_ua,\"\"),\"(?i)(nuclei|sqlmap|gobuster|ffuf|feroxbuster)\"),\"Offensive Scanner UA\", true(),\"Agentic Script Recon\"), Posture=if(isnotnull(violationType), if(lower(tostring(mvindex(passive,0)))=\"true\" OR mvindex(action,0)=\"Reported\",\"PASSIVE\",\"BLOCKED\"), \"WAF_BYPASS\"), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$)), mode_req=upper(trim($waf_mode|s$))\n| where SourceIP!=\"-\" AND NOT match(SourceIP,\"^(172\\.(?:1[6-9]|2\\d|3[01])\\.|10\\.|192\\.168\\.|127\\.)\") AND (app_req=\"*\" OR like(lower(Target),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\"))) AND (mode_req=\"ALL\" OR Posture=mode_req OR Posture=\"WAF_BYPASS\")\n| iplocation SourceIP\n| eval CleanCity=replace(coalesce(City,\"\"),\"\\s*\\(.*\\)$\",\"\"), Origin=if(CleanCity!=\"\" AND isnotnull(Country), CleanCity.\", \".Country, coalesce(Country,\"-\")), Time=strftime(_time,\"%H:%M:%S\")\n| dedup 1 SourceIP Vector Target\n| sort 0 - _time\n| table Time Vector SourceIP Origin Target Posture\n| head 40",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_agentic_behavioral": {
+      "type": "ds.search",
+      "name": "Agentic AI / ARTEX Behavioral Recon & WAF-Bypass Watch (Origin Web + K8s Ingress)",
+      "options": {
+        "query": "(`artex_web_base` (\"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"retest-verification\" OR \"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\" OR \"feroxbuster\" OR \"Amazon CloudFront\" OR \"\\\" 404 \" OR \"\\\" 401 \" OR \"\\\" 403 \" OR \"\\\" 500 \" OR \"\\\" 502 \" OR \"\\\" 503 \")) OR (`artex_k8s_base` (\"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"retest-verification\" OR \"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\" OR \"feroxbuster\" OR \"\\\"status\\\":404\" OR \"\\\"status\\\":401\" OR \"\\\"status\\\":403\" OR \"\\\"status\\\":500\" OR \"\\\"status\\\":502\" OR \"\\\"status\\\":503\"))\n| fields _time index host sourcetype clientip c_ip status sc_status useragent cs_User_Agent uri cs_uri_stem remote_addr x_forwarded_for domain path http_user_agent _raw\n| rex field=_raw \"^(?:\\d{1,3}(?:\\.\\d{1,3}){3}\\s+\\d+\\s+)?(?<r_ip>\\d{1,3}(?:\\.\\d{1,3}){3})(?:,\\s*\\d{1,3}(?:\\.\\d{1,3}){3})*\\s\"\n| rex field=_raw \"\\\"(?<r_method>[A-Z]+)\\s+(?<r_uri>\\S+)\\s+HTTP/[\\d.]+\\\"\\s+(?<r_status>\\d{3})(?:\\s+\\d+)?\\s+\\\"[^\\\"]*\\\"\\s+\\\"(?<r_ua>[^\\\"]*)\\\"\"\n| eval k8s_ip=if(isnotnull(x_forwarded_for) OR isnotnull(remote_addr), coalesce(if(match(x_forwarded_for,\"^\\d{1,3}(?:\\.\\d{1,3}){3}\"), replace(x_forwarded_for,\",.*$\",\"\"), null()), remote_addr), null()), SourceIP=coalesce(k8s_ip, r_ip, clientip, c_ip, \"-\"), Target=coalesce(domain, host), Layer=if(isnotnull(domain) OR isnotnull(remote_addr),\"K8s_Ingress\",\"Origin_Web\"), URI=coalesce(path, r_uri, uri, cs_uri_stem, \"-\"), Status=coalesce(r_status, if(isnotnull(status), tostring(status), null()), sc_status, \"-\"), UA=coalesce(http_user_agent, r_ua, useragent, cs_User_Agent, \"-\"), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$))\n| where SourceIP!=\"-\" AND NOT match(SourceIP,`artex_shared_proxy_regex`) AND (app_req=\"*\" OR like(lower(Target),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\")))\n| eval Zone=if(match(SourceIP,\"^(172\\.(?:1[6-9]|2\\d|3[01])\\.|10\\.|192\\.168\\.)\"),\"INTERNAL_ENDPOINT\",\"EXTERNAL\"), is_script_ua=if(match(UA,\"(?i)^(curl/|python-requests|Python-urllib|Go-http-client|httpx|aiohttp|libwww-perl|nuclei|sqlmap|gobuster|ffuf|feroxbuster)\") OR match(UA,\"(?i)retest-verification\"),1,0), is_explicit_tool=if(match(UA,\"(?i)(retest-verification|nuclei|sqlmap|gobuster|ffuf|feroxbuster)\"),1,0), is_browser_ua=if(match(UA,\"(?i)^Mozilla/\"),1,0)\n| stats count AS Events dc(URI) AS UniqueURIs dc(UA) AS UniqueUAs count(eval(Status=\"404\")) AS HTTP404 count(eval(Status=\"401\" OR Status=\"403\")) AS HTTP401_403 count(eval(tonumber(Status)>=500)) AS HTTP5xx sum(is_script_ua) AS ScriptUAs sum(is_explicit_tool) AS ExplicitToolUAs sum(is_browser_ua) AS BrowserUAs values(Zone) AS Zone values(Layer) AS Layers values(Target) AS Targets values(UA) AS SampleUAs max(_time) AS last_seen BY SourceIP\n| eval ReconErrors=HTTP404+HTTP401_403\n| where ExplicitToolUAs>0 OR (ScriptUAs>=5 AND BrowserUAs>=5 AND (UniqueURIs>=25 OR ReconErrors>=30)) OR (ReconErrors>=50 AND UniqueURIs>=30) OR (HTTP5xx>=20 AND UniqueURIs>=20)\n| iplocation SourceIP\n| eval CleanCity=replace(coalesce(City,\"\"),\"\\s*\\(.*\\)$\",\"\"), Origin=if(Zone=\"INTERNAL_ENDPOINT\",\"Internal Network (RFC1918)\", if(CleanCity!=\"\" AND isnotnull(Country), CleanCity.\", \".Country, coalesce(Country,\"Unknown\"))), Classification=case(Zone=\"INTERNAL_ENDPOINT\" AND (ExplicitToolUAs>0 OR (ScriptUAs>=5 AND BrowserUAs>=5 AND (UniqueURIs>=25 OR ReconErrors>=30))),\"CRITICAL [INTERNAL]: Potential Compromised Endpoint / ARTEX\", ExplicitToolUAs>0 OR (ScriptUAs>=5 AND BrowserUAs>=5 AND (UniqueURIs>=25 OR ReconErrors>=30)),\"CRITICAL: Agentic Mix (Script+Browser + Recon)\", ReconErrors>=50 AND UniqueURIs>=30,\"HIGH: Endpoint Recon Burst (404/401/403)\", true(),\"MEDIUM: Broad 5xx Fuzzing\"), SortOrder=case(match(Classification,\"^CRITICAL \\[INTERNAL\\]\"),0, match(Classification,\"^CRITICAL\"),1, match(Classification,\"^HIGH\"),2, true(),3), Targets=mvindex(Targets,0,6), SampleUAs=mvindex(SampleUAs,0,4), LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\")\n| sort 0 SortOrder - Events - ReconErrors\n| table LastSeen Classification Zone SourceIP Origin Layers Targets Events UniqueURIs UniqueUAs HTTP404 HTTP401_403 HTTP5xx ScriptUAs BrowserUAs SampleUAs\n| head 100",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_kpi_behavioral_ips": {
+      "type": "ds.chain",
+      "name": "KPI — Agentic Behavioral / WAF-Bypass IPs",
+      "options": {
+        "extend": "ds_agentic_behavioral",
+        "query": "| stats count AS BehavioralIPs count(eval(match(Classification,\"^CRITICAL\"))) AS CriticalBehavioralIPs\n| fillnull value=0 BehavioralIPs CriticalBehavioralIPs"
+      }
+    },
+    "ds_waf_base": {
+      "type": "ds.search",
+      "name": "Edge WAF High-Risk & Perimeter Violations",
+      "options": {
+        "query": "`artex_waf_base` violationType IN (\"SQL Injection\",\"Large File Upload\",\"URL Access Violation\",\"Remote File Inclusion\",\"Cross Site Scripting\",\"Code Injection\",\"Path Traversal\",\"Fingerprinting\",\"Predictable Resource Location\",\"Evasion\",\"Rate Limiting\",\"API Security Violation\",\"Folder Access Violation\",\"Server Information Leakage\")\n| fields _time sourceIp applicationName violationType action passive\n| eval SourceIP=coalesce(mvindex(sourceIp,0),\"-\"), App=coalesce(mvindex(applicationName,0),\"Unknown\"), Violation=mvindex(violationType,0), Act=mvindex(action,0), Pass=lower(tostring(mvindex(passive,0))), Mode=if(Pass=\"true\" OR Act=\"Reported\" OR Act=\"Modified\",\"PASSIVE\",\"BLOCKED\"), is_high_risk=if(Violation IN (\"SQL Injection\",\"Large File Upload\",\"URL Access Violation\",\"Remote File Inclusion\",\"Cross Site Scripting\",\"Code Injection\",\"Path Traversal\",\"Fingerprinting\",\"Predictable Resource Location\",\"Evasion\",\"Folder Access Violation\"),1,0), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$)), mode_req=upper(trim($waf_mode|s$))\n| where (app_req=\"*\" OR like(lower(App),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\"))) AND (mode_req=\"ALL\" OR Mode=mode_req)\n| stats count AS Events latest(_time) AS last_seen count(eval(Mode=\"PASSIVE\")) AS PassiveHits count(eval(Mode=\"BLOCKED\")) AS BlockedHits BY SourceIP App Violation Mode is_high_risk",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_kpi_agentic_ips": {
+      "type": "ds.chain",
+      "name": "KPI — WAF Multi-Vector Attacker IPs (>=3)",
+      "options": {
+        "extend": "ds_waf_base",
+        "query": "| where is_high_risk=1 AND SourceIP!=\"-\"\n| stats dc(Violation) AS TechCount sum(Events) AS TotalHits BY SourceIP\n| stats count(eval(TechCount>=3)) AS MultiTechIPs count(eval(TechCount>=2)) AS DualTechIPs\n| fillnull value=0 MultiTechIPs DualTechIPs"
+      }
+    },
+    "ds_kpi_passive_exposure": {
+      "type": "ds.chain",
+      "name": "KPI — High-Risk Attacks Hitting Passive WAF Policies",
+      "options": {
+        "extend": "ds_waf_base",
+        "query": "| where is_high_risk=1 AND Mode=\"PASSIVE\"\n| stats sum(Events) AS PassiveAttackEvents dc(App) AS PassiveExposedApps\n| fillnull value=0 PassiveAttackEvents PassiveExposedApps"
+      }
+    },
+    "ds_waf_passive_vs_block": {
+      "type": "ds.chain",
+      "name": "WAF Enforcement Posture — Passive vs Blocked",
+      "options": {
+        "extend": "ds_waf_base",
+        "query": "| where is_high_risk=1\n| stats sum(PassiveHits) AS \"Passive (Reported)\" sum(BlockedHits) AS \"Blocked\" BY Violation\n| eval Total='Passive (Reported)'+'Blocked'\n| sort 0 - Total\n| fields - Total\n| rename Violation AS Vector\n| head 12"
+      }
+    },
+    "ds_suspect_ips_table": {
+      "type": "ds.chain",
+      "name": "Top Multi-Vector Perimeter Attackers (Edge WAF)",
+      "options": {
+        "extend": "ds_waf_base",
+        "query": "| where (is_high_risk=1 OR Violation=\"Rate Limiting\") AND SourceIP!=\"-\"\n| stats sum(Events) AS TotalHits sum(PassiveHits) AS PassiveHits sum(BlockedHits) AS BlockedHits dc(eval(if(is_high_risk=1,Violation,null()))) AS VectorCount values(Violation) AS Vectors dc(App) AS AppCount values(App) AS TargetApps max(last_seen) AS last_seen BY SourceIP\n| iplocation SourceIP\n| eval CleanCity=replace(coalesce(City,\"\"),\"\\s*\\(.*\\)$\",\"\"), Origin=if(CleanCity!=\"\" AND isnotnull(Country), CleanCity.\", \".Country, coalesce(Country,\"-\")), RiskTier=case(VectorCount>=3,\"CRITICAL: Multi-Vector (>=3)\", VectorCount>=2 AND PassiveHits>0,\"HIGH: Multi-Vector + Passive\", PassiveHits>=50 OR TotalHits>=500,\"HIGH: High-Velocity Burst\", PassiveHits>0,\"MEDIUM: Passive Hit\", true(),\"LOW: Blocked Single-Vector\"), SortOrder=case(VectorCount>=3,1, VectorCount>=2 AND PassiveHits>0,2, PassiveHits>=50 OR TotalHits>=500,3, PassiveHits>0,4, true(),5), LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\"), TargetApps=mvindex(TargetApps,0,4)\n| sort 0 SortOrder - VectorCount - PassiveHits - TotalHits\n| table LastSeen RiskTier SourceIP Origin VectorCount Vectors TargetApps PassiveHits BlockedHits TotalHits\n| head 100"
+      }
+    },
+    "ds_passive_apps_table": {
+      "type": "ds.chain",
+      "name": "Edge WAF Passive-Mode Hardening Queue (P1–P4)",
+      "options": {
+        "extend": "ds_waf_base",
+        "query": "| where Mode=\"PASSIVE\"\n| stats sum(Events) AS TotalPassive dc(SourceIP) AS UniqueIPs sum(eval(if(Violation=\"SQL Injection\",Events,0))) AS SQLi sum(eval(if(Violation=\"Large File Upload\",Events,0))) AS LargeFileUpload sum(eval(if(Violation=\"Remote File Inclusion\",Events,0))) AS RFI sum(eval(if(Violation=\"URL Access Violation\",Events,0))) AS URLAccess sum(eval(if(Violation=\"API Security Violation\",Events,0))) AS APIViolation sum(eval(if(Violation=\"Server Information Leakage\",Events,0))) AS InfoLeak max(last_seen) AS last_seen BY App\n| eval Priority=case(SQLi>0 OR RFI>0,\"P1: SQLi / RFI Passive\", LargeFileUpload>0,\"P2: File Upload Passive\", URLAccess>0,\"P3: URL Access Passive\", true(),\"P4: API / InfoLeak Passive\"), PriorityOrder=case(SQLi>0 OR RFI>0,1, LargeFileUpload>0,2, URLAccess>0,3, true(),4), LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\")\n| sort 0 PriorityOrder - SQLi - LargeFileUpload - TotalPassive\n| table Priority App UniqueIPs SQLi LargeFileUpload RFI URLAccess APIViolation InfoLeak TotalPassive LastSeen\n| head 100"
+      }
+    },
+    "ds_waf_timeline": {
+      "type": "ds.search",
+      "name": "Perimeter Attack Velocity Timeline (15m Buckets)",
+      "options": {
+        "query": "`artex_waf_base` violationType IN (\"SQL Injection\",\"Large File Upload\",\"URL Access Violation\",\"Remote File Inclusion\",\"Cross Site Scripting\",\"Code Injection\",\"Path Traversal\",\"Fingerprinting\",\"Predictable Resource Location\",\"Evasion\",\"Rate Limiting\")\n| fields _time sourceIp applicationName violationType action passive\n| eval SourceIP=coalesce(mvindex(sourceIp,0),\"-\"), App=coalesce(mvindex(applicationName,0),\"Unknown\"), Violation=mvindex(violationType,0), Mode=if(lower(tostring(mvindex(passive,0)))=\"true\" OR mvindex(action,0)=\"Reported\" OR mvindex(action,0)=\"Modified\",\"PASSIVE\",\"BLOCKED\"), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$)), mode_req=upper(trim($waf_mode|s$))\n| where (app_req=\"*\" OR like(lower(App),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\"))) AND (mode_req=\"ALL\" OR Mode=mode_req)\n| timechart span=15m count AS Events BY Violation limit=8 useother=t",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_oast_dns": {
+      "type": "ds.search",
+      "name": "Outbound OAST / SSRF DNS Callback Queries",
+      "options": {
+        "query": "`artex_dns_base` (\"oast.\" OR \"interact.sh\" OR \"burpcollaborator\" OR \"dnslog.cn\" OR \"oastify.com\" OR \"canarytokens.com\")\n| rex \"client\\s+(?:@\\S+\\s+)?(?<SourceIP>\\d+\\.\\d+\\.\\d+\\.\\d+)#\\d+.*query:\\s+(?<QueryDomain>\\S+)\"\n| eval SourceIP=coalesce(SourceIP, src_ip, \"-\"), QueryDomain=lower(coalesce(QueryDomain, query, \"-\")), src_req=lower(trim($source_filter|s$))\n| where (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\")))\n| eval Classification=if(match(QueryDomain,`artex_allowlisted_oast_regex`),\"ALLOWLISTED_AUTHORIZED_DAST\",\"INVESTIGATE_UNEXPECTED_OAST\")\n| stats count AS Queries latest(_time) AS last_seen values(SourceIP) AS SourceIPs values(host) AS DNSServers BY Classification QueryDomain\n| eval LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\"), SourceIPs=mvindex(SourceIPs,0,8)\n| sort 0 Classification - Queries\n| table LastSeen Classification QueryDomain Queries SourceIPs DNSServers\n| head 100",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_kpi_oast_dns": {
+      "type": "ds.chain",
+      "name": "KPI — Unexpected OAST / SSRF DNS Callbacks",
+      "options": {
+        "extend": "ds_oast_dns",
+        "query": "| where Classification=\"INVESTIGATE_UNEXPECTED_OAST\"\n| stats sum(Queries) AS UnexpectedOASTQueries dc(QueryDomain) AS UnexpectedDomains\n| fillnull value=0 UnexpectedOASTQueries UnexpectedDomains"
+      }
+    },
+    "ds_web_origin_signals": {
+      "type": "ds.search",
+      "name": "Origin Web & K8s Signature Signals (ARTEX Retest, Scanners, SQLi, LFI/RCE, SSRF, CRLF)",
+      "options": {
+        "query": "(`artex_web_base` (\"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\" OR \"feroxbuster\" OR \"nikto\" OR \"wpscan\" OR \"dirsearch\" OR \"retest-verification\" OR \"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"169.254.169.254\" OR \"information_schema\" OR \"union\" OR \"etc/passwd\" OR \"%0a\" OR \"%0d\" OR \"oast.\" OR \"interact.sh\" OR \"artex\" OR \"redteam_ac_\")) OR (`artex_k8s_base` (\"nuclei\" OR \"sqlmap\" OR \"gobuster\" OR \"ffuf\" OR \"retest-verification\" OR \"curl/\" OR \"python-requests\" OR \"Python-urllib\" OR \"169.254.169.254\" OR \"information_schema\" OR \"etc/passwd\" OR \"artex\"))\n| fields _time index host sourcetype clientip c_ip useragent cs_User_Agent uri cs_uri_stem cs_uri_query status sc_status cs_host remote_addr x_forwarded_for domain path query http_user_agent _raw\n| rex field=_raw \"(?<iis_xff>\\d{1,3}(?:\\.\\d{1,3}){3})(?:,\\+?\\s*\\d{1,3}(?:\\.\\d{1,3}){3})*$\"\n| rex field=_raw \"^(?:\\d{1,3}(?:\\.\\d{1,3}){3}\\s+\\d+\\s+)?(?<proxy_xff>\\d{1,3}(?:\\.\\d{1,3}){3})(?:,\\s*\\d{1,3}(?:\\.\\d{1,3}){3})*\\s\"\n| rex field=_raw \"\\\"(?<r_method>[A-Z]+)\\s+(?<r_uri>\\S+)\\s+HTTP/[\\d.]+\\\"\\s+(?<r_status>\\d{3})(?:\\s+\\d+)?\\s+\\\"[^\\\"]*\\\"\\s+\\\"(?<r_ua>[^\\\"]*)\\\"\"\n| eval k8s_ip=if(isnotnull(x_forwarded_for) OR isnotnull(remote_addr), coalesce(if(match(x_forwarded_for,\"^\\d{1,3}(?:\\.\\d{1,3}){3}\"), replace(x_forwarded_for,\",.*$\",\"\"), null()), remote_addr), null()), RawIP=coalesce(clientip, c_ip, \"-\"), ExtractedXFF=coalesce(k8s_ip, if(isnotnull(proxy_xff) AND NOT match(proxy_xff,`artex_shared_proxy_regex`), proxy_xff, null()), if(isnotnull(iis_xff) AND iis_xff!=RawIP, iis_xff, null())), SourceIP=coalesce(ExtractedXFF, RawIP), IPVisibility=if(isnotnull(ExtractedXFF),\"REAL_XFF\", if(match(RawIP,`artex_shared_proxy_regex`),\"LB_SNAT_ONLY\",\"DIRECT_IP\")), UA=coalesce(http_user_agent, r_ua, useragent, cs_User_Agent, \"-\"), FullURI=coalesce(if(isnotnull(path), if(isnotnull(query) AND query!=\"\", path.\"?\".query, path), null()), r_uri, uri, if(isnotnull(cs_uri_query) AND cs_uri_query!=\"-\", cs_uri_stem.\"?\".cs_uri_query, cs_uri_stem), \"-\"), Status=coalesce(r_status, if(isnotnull(status), tostring(status), null()), sc_status, \"-\"), Target=coalesce(domain, cs_host, host)\n| eval Signal=case(match(UA,\"(?i)retest-verification\"),\"ARTEX_Retest_UA\", match(UA,\"(?i)(nuclei|sqlmap|gobuster|ffuf|Fuzz Faster|feroxbuster|nikto|wpscan|dirsearch|acunetix)\"),\"Scanner_UA\", match(FullURI,\"(?i)(^|[^a-z])(artex|redteam_ac_)\") OR match(UA,\"(?i)(^|[^a-z])artex\\b\"),\"ARTEX_Marker\", match(FullURI,\"(?i)(169\\.254\\.169\\.254|100\\.100\\.100\\.200|\\.oast\\.(pro|live|site|online|fun|me)|interact\\.sh|oastify\\.com)\"),\"SSRF_OAST_Probe\", match(FullURI,\"(?i)(union[\\s+%]+select|information_schema|sleep\\(|benchmark\\()\"),\"SQLi_URI\", match(FullURI,\"(?i)(\\.\\./|etc/passwd|cmd=|;id\\b|shell\\.php)\"),\"LFI_RCE_URI\", match(FullURI,\"(?i)(%0a|%0d)\"),\"CRLF_LogForge\", match(UA,\"(?i)^(curl/|python-requests|Python-urllib)\") AND NOT match(SourceIP,`artex_shared_proxy_regex`),\"Script_Tool_UA\", true(),null()), Zone=if(match(SourceIP,\"^(172\\.(?:1[6-9]|2\\d|3[01])\\.|10\\.|192\\.168\\.)\"),\"INTERNAL_ENDPOINT\",\"EXTERNAL\"), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$))\n| where isnotnull(Signal) AND (app_req=\"*\" OR like(lower(host),replace(app_req,\"[*]\",\"%\")) OR like(lower(Target),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(SourceIP),replace(src_req,\"[*]\",\"%\")))\n| stats count AS Events latest(_time) AS last_seen values(Status) AS HTTPStatus dc(FullURI) AS UniqueURIs values(FullURI) AS SampleURIs values(UA) AS SampleUAs BY Signal Zone Target SourceIP IPVisibility\n| iplocation SourceIP\n| eval CleanCity=replace(coalesce(City,\"\"),\"\\s*\\(.*\\)$\",\"\"), Origin=if(Zone=\"INTERNAL_ENDPOINT\",\"Internal Network (RFC1918)\", if(CleanCity!=\"\" AND isnotnull(Country), CleanCity.\", \".Country, coalesce(Country,\"Unknown\"))), LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\"), SampleURIs=mvindex(SampleURIs,0,3), SampleUAs=mvindex(SampleUAs,0,2), SortOrder=case(Signal IN (\"ARTEX_Retest_UA\",\"ARTEX_Marker\",\"Scanner_UA\",\"SSRF_OAST_Probe\"),1, Signal IN (\"SQLi_URI\",\"LFI_RCE_URI\",\"CRLF_LogForge\"),2, true(),3)\n| sort 0 SortOrder - Events\n| table LastSeen Signal Zone Target SourceIP Origin IPVisibility HTTPStatus UniqueURIs Events SampleURIs SampleUAs\n| head 100",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_edr_web_corroboration": {
+      "type": "ds.search",
+      "name": "EDR & NGFW ARTEX / Web-Process Corroboration",
+      "options": {
+        "query": "`artex_edr_base`\n| fields _time alert_id incident_id severity status source host_name action_local_ip action_remote_ip actor_process_image_name action_process_image_name action_process_image_command_line os_actor_effective_username user_name name\n| eval Host=if(isnull(host_name) OR host_name=\"null\" OR host_name=\"\",\"-\",host_name), Actor=if(isnull(actor_process_image_name) OR actor_process_image_name=\"null\" OR actor_process_image_name=\"\",\"-\",actor_process_image_name), Child=if(isnull(action_process_image_name) OR action_process_image_name=\"null\" OR action_process_image_name=\"\",\"-\",action_process_image_name), RemoteIP=if(isnull(action_remote_ip) OR action_remote_ip=\"null\" OR action_remote_ip=\"\",\"-\",action_remote_ip), LocalIP=if(isnull(action_local_ip) OR action_local_ip=\"null\" OR action_local_ip=\"\",\"-\",action_local_ip), OSUser=if(isnull(os_actor_effective_username) OR os_actor_effective_username=\"null\" OR os_actor_effective_username=\"\",\"-\",os_actor_effective_username), RawUser=if(isnull(user_name) OR user_name=\"null\" OR user_name=\"\",\"-\",user_name), Sources=mvjoin(source,\", \"), is_artex_sig=if(match(name,\"(?i)(^|[^a-z])artex\\b\"),1,0), is_web_proc=if(match(Actor,\"(?i)(w3wp|httpd|apache|nginx|php-fpm|php\\.exe|node|java|tomcat|gunicorn|uvicorn|iisexpress)\"),1,0), is_web_exploit=if(match(name,\"(?i)(sql injection|file.*upload|command injection|command execution|webshell|ssrf|scanner|zgrab|masscan|traversal|rce|exploit|(^|[^a-z])artex\\b)\"),1,0)\n| where is_artex_sig=1 OR is_web_proc=1 OR is_web_exploit=1\n| eval TelemetryLayer=case(is_artex_sig=1,\"CRITICAL_ARTEX_NGFW_SIG\", Host!=\"-\" AND is_web_proc=1,\"HOST_EDR_WEB_PROCESS\", Host!=\"-\",\"HOST_EDR_ALERT\", true(),\"NETWORK_NGFW_ALERT\"), UserAttribution=if(OSUser!=\"-\",\"VERIFIED_OS: \".OSUser, if(RawUser!=\"-\",\"UNVERIFIED_META: \".RawUser,\"-\")), app_req=lower(trim($app_filter|s$)), src_req=lower(trim($source_filter|s$))\n| where (app_req=\"*\" OR like(lower(Host),replace(app_req,\"[*]\",\"%\")) OR like(lower(name),replace(app_req,\"[*]\",\"%\"))) AND (src_req=\"*\" OR like(lower(RemoteIP),replace(src_req,\"[*]\",\"%\")) OR like(lower(LocalIP),replace(src_req,\"[*]\",\"%\")))\n| stats count AS Alerts latest(_time) AS last_seen latest(severity) AS Severity values(Host) AS Hosts values(Actor) AS ActorProcs values(Child) AS ChildProcs values(RemoteIP) AS RemoteIPs values(UserAttribution) AS UserAttribution values(Sources) AS Sources BY TelemetryLayer name\n| eval LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\"), SortOrder=case(TelemetryLayer=\"CRITICAL_ARTEX_NGFW_SIG\",0, TelemetryLayer=\"HOST_EDR_WEB_PROCESS\",1, TelemetryLayer=\"HOST_EDR_ALERT\",2, true(),3), Hosts=mvindex(Hosts,0,5), RemoteIPs=mvindex(RemoteIPs,0,5)\n| sort 0 SortOrder - Alerts\n| table LastSeen TelemetryLayer Severity name Alerts Hosts ActorProcs ChildProcs RemoteIPs UserAttribution Sources\n| head 100",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_kpi_edr_corrob": {
+      "type": "ds.chain",
+      "name": "KPI — EDR / NGFW Corroboration Counts",
+      "options": {
+        "extend": "ds_edr_web_corroboration",
+        "query": "| stats sum(eval(if(TelemetryLayer=\"CRITICAL_ARTEX_NGFW_SIG\",Alerts,0))) AS ArtexNgfwAlerts sum(eval(if(TelemetryLayer=\"HOST_EDR_WEB_PROCESS\",Alerts,0))) AS HostWebProcAlerts\n| fillnull value=0 ArtexNgfwAlerts HostWebProcAlerts"
+      }
+    },
+    "ds_linux_audit_exec": {
+      "type": "ds.search",
+      "name": "Linux auditd Web/Shell Command Execution",
+      "options": {
+        "query": "`artex_linux_audit_base` type=\"SYSCALL\"\n| fields _time host exe comm uid euid auid key\n| eval uid_str=tostring(uid), key_str=coalesce(key,\"-\"), exe_str=coalesce(exe,\"-\"), comm_str=coalesce(comm,\"-\"), app_req=lower(trim($app_filter|s$))\n| where (key_str=\"web_exec\" OR uid_str IN (\"33\",\"48\",\"101\",\"998\",\"999\",\"65532\") OR match(comm_str,\"(?i)^(sh|bash|dash|curl|wget|nc|ncat|python|python3|perl|php|id|whoami|base64)$\")) AND (app_req=\"*\" OR like(lower(host),replace(app_req,\"[*]\",\"%\")))\n| eval RuleMatch=case(key_str=\"web_exec\",\"CONFIRMED_WEB_EXEC_RULE\", uid_str IN (\"33\",\"48\",\"101\",\"998\",\"999\",\"65532\"),\"WEB_RUNTIME_UID_EXEC\", true(),\"SHELL_OR_RECON_BINARY\")\n| stats count AS Executions latest(_time) AS last_seen values(uid_str) AS UIDs values(auid) AS AUIDs values(key_str) AS AuditKeys BY RuleMatch host comm_str exe_str\n| eval LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\")\n| sort 0 RuleMatch - Executions\n| rename comm_str AS Command exe_str AS Executable\n| table LastSeen RuleMatch host Command Executable UIDs AUIDs AuditKeys Executions\n| appendpipe [| stats count | where count=0 | eval LastSeen=strftime(now(),\"%Y-%m-%d %H:%M:%S\"), RuleMatch=\"CLEAR: 0 Web/Shell Execs on Audited Hosts\", host=\"Check Tab 3 for auditd Coverage Gaps\", Command=\"-\", Executable=\"-\", UIDs=\"-\", AUIDs=\"-\", AuditKeys=\"-\", Executions=0 | fields - count]\n| head 100",
+        "queryParameters": {
+          "earliest": "$global_time.earliest$",
+          "latest": "$global_time.latest$"
+        }
+      }
+    },
+    "ds_kpi_auditd_exec": {
+      "type": "ds.chain",
+      "name": "KPI — Linux auditd Web/Shell Executions",
+      "options": {
+        "extend": "ds_linux_audit_exec",
+        "query": "| stats sum(Executions) AS AuditdExecCount\n| fillnull value=0 AuditdExecCount"
+      }
+    },
+    "ds_web_telemetry_coverage": {
+      "type": "ds.search",
+      "name": "Origin Web Log Coverage & Real-IP (XFF) Readiness (Last 24h)",
+      "options": {
+        "query": "`artex_web_base`\n| fields _time host sourcetype clientip c_ip _raw\n| eval raw_ip=coalesce(clientip, c_ip, \"-\"), has_xff_hint=if(match(_raw,\"(?i)((?:\\d{1,3}(?:\\.\\d{1,3}){3}\\s+\\d+\\s+)?\\d{1,3}(?:\\.\\d{1,3}){3},\\s*\\d{1,3}(?:\\.\\d{1,3}){3}|\\d+\\s+\\d{1,3}(?:\\.\\d{1,3}){3}(?:,\\+?\\s*\\d{1,3}(?:\\.\\d{1,3}){3})*$)\"),1,0), is_lb_ip=if(match(raw_ip,`artex_shared_proxy_regex`) OR match(_raw,`artex_shared_proxy_regex`),1,0)\n| stats count AS Events24h max(_time) AS last_seen dc(raw_ip) AS DistinctLoggedIPs sum(is_lb_ip) AS LBSnatRows sum(has_xff_hint) AS XFFPatternRows BY host sourcetype\n| eval LastSeen=strftime(last_seen,\"%Y-%m-%d %H:%M:%S\"), XFFReadiness=case(XFFPatternRows>0,\"XFF_IN_RAW_NEEDS_EXTRACTION\", LBSnatRows>0 AND XFFPatternRows=0,\"GAP: LB_SNAT_ONLY (NO XFF)\", true(),\"DIRECT_OR_EXTRACTED_IP\"), app_req=lower(trim($app_filter|s$))\n| where app_req=\"*\" OR like(lower(host),replace(app_req,\"[*]\",\"%\"))\n| sort 0 XFFReadiness - Events24h\n| table host sourcetype XFFReadiness Events24h DistinctLoggedIPs LBSnatRows XFFPatternRows LastSeen\n| head 100",
+        "queryParameters": {
+          "earliest": "-24h",
+          "latest": "now"
+        }
+      }
+    },
+    "ds_kpi_xff_gaps": {
+      "type": "ds.chain",
+      "name": "KPI — Web XFF Readiness Gaps",
+      "options": {
+        "extend": "ds_web_telemetry_coverage",
+        "query": "| stats count(eval(XFFReadiness=\"GAP: LB_SNAT_ONLY (NO XFF)\")) AS SnatOnlyHosts count(eval(XFFReadiness=\"XFF_IN_RAW_NEEDS_EXTRACTION\")) AS NeedsExtractionHosts\n| fillnull value=0 SnatOnlyHosts NeedsExtractionHosts"
+      }
+    },
+    "ds_linux_audit_coverage": {
+      "type": "ds.search",
+      "name": "Linux Web Server auditd Coverage Gap (Last 24h)",
+      "options": {
+        "query": "`artex_web_base` sourcetype!=\"ms:iis:auto\"\n| stats count AS WebEvents max(_time) AS last_web BY host\n| eval HostKey=lower(host), Role=\"Linux Web / App Host\"\n| join type=outer HostKey [search `artex_linux_audit_base` earliest=-24h latest=now | stats count AS AuditEvents max(_time) AS last_audit BY host | eval HostKey=lower(host) | stats sum(AuditEvents) AS AuditEvents max(last_audit) AS last_audit latest(host) AS AuditHost BY HostKey]\n| eval HostName=coalesce(host, AuditHost), Role=coalesce(Role, \"Other Linux Host (auditd only)\")\n| fillnull value=0 WebEvents AuditEvents\n| eval AuditStatus=case(WebEvents>0 AND AuditEvents>0,\"COVERED (Web + auditd)\", WebEvents>0 AND AuditEvents=0,\"GAP: WEB HOST MISSING AUDITD\", true(),\"AUDITD_ONLY\"), LastWeb=if(isnotnull(last_web),strftime(last_web,\"%Y-%m-%d %H:%M:%S\"),\"-\"), LastAudit=if(isnotnull(last_audit),strftime(last_audit,\"%Y-%m-%d %H:%M:%S\"),\"-\"), app_req=lower(trim($app_filter|s$))\n| where app_req=\"*\" OR like(lower(HostName),replace(app_req,\"[*]\",\"%\"))\n| sort 0 AuditStatus - WebEvents - AuditEvents\n| table HostName Role AuditStatus WebEvents AuditEvents LastWeb LastAudit\n| head 100",
+        "queryParameters": {
+          "earliest": "-24h",
+          "latest": "now"
+        }
+      }
+    },
+    "ds_kpi_auditd_gaps": {
+      "type": "ds.chain",
+      "name": "KPI — Linux Web Hosts Missing auditd",
+      "options": {
+        "extend": "ds_linux_audit_coverage",
+        "query": "| stats count(eval(AuditStatus=\"GAP: WEB HOST MISSING AUDITD\")) AS MissingAuditdHosts\n| fillnull value=0 MissingAuditdHosts"
+      }
+    }
+  },
+  "visualizations": {
+    "viz_header": {
+      "type": "splunk.markdown",
+      "options": {
+        "markdown": "### CYBERTHREAT LIVE MAP — ARTEX & AGENTIC AI THREAT MONITORING\n**Global Threat Telemetry & Automated Offensive Framework Defense** · Correlates **Origin Web & Kubernetes WAF-Bypass Behavior** (`EXTERNAL` + `INTERNAL_ENDPOINT`), **Edge Cloud WAF**, **OAST / SSRF DNS**, **EDR / NGFW Alerts**, and **Linux auditd**. Configure your local indexes once in `detections/macros.conf`. Click any **Source IP** or **Target App** to cross-filter across all tabs, or drag the timeline to zoom."
+      }
+    },
+    "viz_kpi_behavioral_ips": {
+      "type": "splunk.singlevalue",
+      "title": "Agentic / WAF-Bypass IPs",
+      "description": "Origin Web & K8s sources with explicit ARTEX/scanner UAs or broad 404/401/403 bursts.",
+      "dataSources": {
+        "primary": "ds_kpi_behavioral_ips"
+      },
+      "context": {
+        "behavioralColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1, "to": 5 },
+          { "value": "#C0392B", "from": 5 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('BehavioralIPs') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(behavioralColors)",
+        "majorFontSize": 36,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_agentic_ips": {
+      "type": "splunk.singlevalue",
+      "title": "WAF Multi-Vector IPs (>=3)",
+      "description": "Edge WAF sources executing 3+ distinct attack categories.",
+      "dataSources": {
+        "primary": "ds_kpi_agentic_ips"
+      },
+      "context": {
+        "wafMultiColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1, "to": 3 },
+          { "value": "#C0392B", "from": 3 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('MultiTechIPs') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(wafMultiColors)",
+        "majorFontSize": 36,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_passive_hits": {
+      "type": "splunk.singlevalue",
+      "title": "Passive WAF Attack Hits",
+      "description": "High-risk attacks logged as Reported (unblocked) on Edge WAF.",
+      "dataSources": {
+        "primary": "ds_kpi_passive_exposure"
+      },
+      "context": {
+        "passiveColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1, "to": 1000 },
+          { "value": "#C0392B", "from": 1000 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('PassiveAttackEvents') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(passiveColors)",
+        "majorFontSize": 36,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_geo_countries": {
+      "type": "splunk.singlevalue",
+      "title": "Attack Origin Countries",
+      "description": "Distinct geolocated source countries active on the Live Threat Map.",
+      "dataSources": {
+        "primary": "ds_kpi_geo_countries"
+      },
+      "context": {
+        "geoColors": [
+          { "value": "#2E86C1", "to": 10 },
+          { "value": "#E67E22", "from": 10, "to": 25 },
+          { "value": "#C0392B", "from": 25 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('OriginCountries') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(geoColors)",
+        "majorFontSize": 36,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_oast_dns": {
+      "type": "splunk.singlevalue",
+      "title": "Unexpected OAST DNS",
+      "description": "Outbound SSRF / OAST DNS callbacks excluding authorized DAST scanners.",
+      "dataSources": {
+        "primary": "ds_kpi_oast_dns"
+      },
+      "context": {
+        "oastColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#C0392B", "from": 1 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('UnexpectedOASTQueries') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(oastColors)",
+        "majorFontSize": 36,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_live_threat_map": {
+      "type": "splunk.map",
+      "title": "Global Cyberthreat Live Map — Attack Origins & Agentic Hotspots",
+      "description": "Interactive cluster hotspots combining Agentic WAF-Bypass recon (Origin Web & K8s) with Edge WAF attacks. Zoom in to inspect city-level sources.",
+      "dataSources": {
+        "primary": "ds_live_threat_map"
+      },
+      "options": {
+        "layers": [
+          {
+            "type": "bubble"
+          }
+        ],
+        "center": [
+          22,
+          46
+        ],
+        "zoom": 2
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_live_threat_feed": {
+      "type": "splunk.table",
+      "title": "Live Attack Stream — Latest Telemetry",
+      "description": "Real-time ticker of latest WAF violations and WAF-bypassing script recon. Click any row to filter by SourceIP.",
+      "dataSources": {
+        "primary": "ds_live_threat_feed"
+      },
+      "eventHandlers": [
+        {
+          "type": "drilldown.setToken",
+          "options": {
+            "tokens": [
+              {
+                "token": "source_filter",
+                "key": "row.SourceIP.value"
+              }
+            ]
+          }
+        }
+      ],
+      "options": {
+        "count": 12,
+        "drilldown": "row",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_country_choropleth": {
+      "type": "splunk.map",
+      "title": "Global Threat Intensity Heatmap by Country",
+      "description": "Vector world choropleth shaded by attack volume per origin country (native built-in world geometry, no external tile server required).",
+      "dataSources": {
+        "primary": "ds_country_choropleth"
+      },
+      "context": {
+        "choroGradient": {
+          "colors": [
+            "#F9E79F",
+            "#F39C12",
+            "#E74C3C",
+            "#922B21"
+          ]
+        }
+      },
+      "options": {
+        "layers": [
+          {
+            "type": "choropleth",
+            "source": "geo://default/world",
+            "areaIds": "> primary | seriesByIndex(0)",
+            "areaValues": "> primary | seriesByIndex(1)",
+            "dataColors": "> primary | seriesByIndex(1) | gradient(choroGradient)",
+            "choroplethEmptyAreaColor": "transparent",
+            "choroplethStrokeColor": "#78909C",
+            "choroplethOpacity": 0.92
+          }
+        ],
+        "showScale": false,
+        "showBaseLayer": false,
+        "center": [
+          22,
+          20
+        ],
+        "zoom": 1,
+        "showZoomControls": true
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_waf_technique_timeline": {
+      "type": "splunk.column",
+      "title": "Perimeter Attack Velocity Timeline (15m Buckets)",
+      "description": "Stacked Edge WAF violation cadence over time. Drag across bars to zoom into an incident burst window.",
+      "dataSources": {
+        "primary": "ds_waf_timeline"
+      },
+      "eventHandlers": [
+        {
+          "type": "drilldown.setTimeRange",
+          "options": {
+            "events": [
+              "range.select"
+            ],
+            "token": "global_time"
+          }
+        }
+      ],
+      "options": {
+        "stackMode": "stacked",
+        "legendDisplay": "bottom",
+        "xAxisTitleVisibility": "hide",
+        "yAxisTitleText": "Events / 15m",
+        "seriesColors": [
+          "#E74C3C",
+          "#F39C12",
+          "#3498DB",
+          "#9B59B6",
+          "#1ABC9C",
+          "#E67E22",
+          "#2ECC71",
+          "#95A5A6"
+        ]
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_agentic_behavioral_table": {
+      "type": "splunk.table",
+      "title": "Agentic AI / ARTEX Behavioral Recon & WAF-Bypass Watch (Origin Web + K8s Ingress)",
+      "description": "Monitors both EXTERNAL attackers and INTERNAL_ENDPOINT sources (excluding shared LB/K8s SNAT proxies) for explicit ARTEX/scanner UAs or broad recon bursts (UniqueURIs>=25 or 404/401/403>=30). Click any row to filter by SourceIP.",
+      "dataSources": {
+        "primary": "ds_agentic_behavioral"
+      },
+      "eventHandlers": [
+        {
+          "type": "drilldown.setToken",
+          "options": {
+            "tokens": [
+              {
+                "token": "source_filter",
+                "key": "row.SourceIP.value"
+              }
+            ]
+          }
+        }
+      ],
+      "options": {
+        "count": 12,
+        "drilldown": "row",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_suspect_ips_table": {
+      "type": "splunk.table",
+      "title": "Top Multi-Vector Perimeter Attackers (Edge WAF)",
+      "description": "Prioritizes external IPs combining 3+ attack vectors or targeting passive-mode applications. Click any row to filter by SourceIP.",
+      "dataSources": {
+        "primary": "ds_suspect_ips_table"
+      },
+      "eventHandlers": [
+        {
+          "type": "drilldown.setToken",
+          "options": {
+            "tokens": [
+              {
+                "token": "source_filter",
+                "key": "row.SourceIP.value"
+              }
+            ]
+          }
+        }
+      ],
+      "options": {
+        "count": 12,
+        "drilldown": "row",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_waf_passive_vs_block": {
+      "type": "splunk.bar",
+      "title": "WAF Enforcement Posture: Passive vs. Blocked",
+      "description": "Compares unblocked Passive (Reported) attack volume against actively Blocked volume by threat vector.",
+      "dataSources": {
+        "primary": "ds_waf_passive_vs_block"
+      },
+      "options": {
+        "stackMode": "stacked",
+        "legendDisplay": "bottom",
+        "xAxisTitleText": "Events",
+        "yAxisTitleVisibility": "hide",
+        "seriesColorsByField": {
+          "Passive (Reported)": "#E67E22",
+          "Blocked": "#2E86C1"
+        }
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_passive_apps_table": {
+      "type": "splunk.table",
+      "title": "Edge WAF Passive-Mode Hardening Queue (P1–P4)",
+      "description": "Applications receiving active attacks while enforcement is Passive. Prioritize P1 (SQLi/RFI) and P2 (Large File Upload) for Block Mode. Click any row to filter by App.",
+      "dataSources": {
+        "primary": "ds_passive_apps_table"
+      },
+      "eventHandlers": [
+        {
+          "type": "drilldown.setToken",
+          "options": {
+            "tokens": [
+              {
+                "token": "app_filter",
+                "key": "row.App.value"
+              }
+            ]
+          }
+        }
+      ],
+      "options": {
+        "count": 12,
+        "drilldown": "row",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_corrob_header": {
+      "type": "splunk.markdown",
+      "options": {
+        "markdown": "### EXECUTION CORROBORATION & NGFW SIGNATURES (ON-DEMAND TAB)\nSeparates perimeter **Attack Attempts** (Origin Web, K8s Ingress, DNS) from **NGFW Signatures & Confirmed Host Execution** (EDR `CRITICAL_ARTEX_NGFW_SIG` + `HOST_EDR_WEB_PROCESS`, and Linux `auditd` `SYSCALL`).\n- **User Attribution Policy:** Never attribute actions to a human user using `UNVERIFIED_META` (e.g., NGFW User-ID) without corroborating host-side OS telemetry (`VERIFIED_OS`, Sysmon Event 1, or Windows Security `4624`/`4672`)."
+      }
+    },
+    "viz_kpi_artex_ngfw": {
+      "type": "splunk.singlevalue",
+      "title": "ARTEX NGFW Signatures",
+      "description": "NGFW / IPS alerts matching explicit ARTEX tool signatures.",
+      "dataSources": {
+        "primary": "ds_kpi_edr_corrob"
+      },
+      "context": {
+        "artexNgfwColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#C0392B", "from": 1 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('ArtexNgfwAlerts') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(artexNgfwColors)",
+        "majorFontSize": 34,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_edr_webproc": {
+      "type": "splunk.singlevalue",
+      "title": "Host EDR Web-Process Alerts",
+      "description": "Endpoint alerts spawned by w3wp, httpd, nginx, php-fpm, node, or java.",
+      "dataSources": {
+        "primary": "ds_kpi_edr_corrob"
+      },
+      "context": {
+        "webProcColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1, "to": 10 },
+          { "value": "#C0392B", "from": 10 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('HostWebProcAlerts') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(webProcColors)",
+        "majorFontSize": 34,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_auditd_exec": {
+      "type": "splunk.singlevalue",
+      "title": "Linux auditd Web/Shell Execs",
+      "description": "SYSCALL executions matching key=web_exec, web UIDs, or shell/recon tools.",
+      "dataSources": {
+        "primary": "ds_kpi_auditd_exec"
+      },
+      "context": {
+        "auditdColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#C0392B", "from": 1 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('AuditdExecCount') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(auditdColors)",
+        "majorFontSize": 34,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_edr_web_table": {
+      "type": "splunk.table",
+      "title": "EDR & NGFW ARTEX / Web-Process Corroboration",
+      "description": "Elevates CRITICAL_ARTEX_NGFW_SIG and HOST_EDR_WEB_PROCESS above general network exploit/scanner alerts.",
+      "dataSources": {
+        "primary": "ds_edr_web_corroboration"
+      },
+      "options": {
+        "count": 15,
+        "drilldown": "none",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_web_origin_table": {
+      "type": "splunk.table",
+      "title": "Origin Web & K8s Signature Signals (ARTEX Retest, Scanners, SQLi, LFI/RCE, SSRF, CRLF)",
+      "description": "Recovers real XFF client IPs directly from raw logs even when default access_combined field extraction fails. Click any row to filter by SourceIP.",
+      "dataSources": {
+        "primary": "ds_web_origin_signals"
+      },
+      "eventHandlers": [
+        {
+          "type": "drilldown.setToken",
+          "options": {
+            "tokens": [
+              {
+                "token": "source_filter",
+                "key": "row.SourceIP.value"
+              }
+            ]
+          }
+        }
+      ],
+      "options": {
+        "count": 15,
+        "drilldown": "row",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_linux_audit_table": {
+      "type": "splunk.table",
+      "title": "Linux auditd Process Execution Watch",
+      "description": "Monitors SYSCALL events for key=web_exec, web runtime UIDs (33/48/101/998/999/65532), and shell/recon binaries.",
+      "dataSources": {
+        "primary": "ds_linux_audit_exec"
+      },
+      "options": {
+        "count": 12,
+        "drilldown": "none",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_oast_dns_table": {
+      "type": "splunk.table",
+      "title": "Outbound OAST / SSRF DNS Callback Audit",
+      "description": "Tracks outbound DNS lookups to common OAST/canary domains while separating authorized DAST scanners.",
+      "dataSources": {
+        "primary": "ds_oast_dns"
+      },
+      "options": {
+        "count": 12,
+        "drilldown": "none",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_readiness_header": {
+      "type": "splunk.markdown",
+      "options": {
+        "markdown": "### TELEMETRY READINESS & VISIBILITY COVERAGE AUDIT (LAST 24H)\nTracks concrete logging and host-auditing gaps required to separate automated agentic recon from real RCE compromise:\n1. **Real Client IP (`X-Forwarded-For`) & Parsing:** Hosts marked `XFF_IN_RAW_NEEDS_EXTRACTION` log multi-IP XFF prefixes that break default `access_combined` extraction; hosts marked `GAP: LB_SNAT_ONLY` log only Load Balancer SNAT IPs.\n2. **Linux `auditd` (`web_exec`):** Linux web servers marked `GAP: WEB HOST MISSING AUDITD` lack kernel-level `execve`/`execveat` telemetry required to corroborate RCE execution."
+      }
+    },
+    "viz_kpi_snat_only": {
+      "type": "splunk.singlevalue",
+      "title": "Web Hosts Missing XFF",
+      "description": "Origin web hosts logging only shared Load Balancer SNAT IPs.",
+      "dataSources": {
+        "primary": "ds_kpi_xff_gaps"
+      },
+      "context": {
+        "snatColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1, "to": 5 },
+          { "value": "#C0392B", "from": 5 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('SnatOnlyHosts') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(snatColors)",
+        "majorFontSize": 34,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_needs_extract": {
+      "type": "splunk.singlevalue",
+      "title": "Hosts Needing XFF Parsing",
+      "description": "Web hosts capturing XFF in raw logs where Splunk props.conf extraction needs tuning.",
+      "dataSources": {
+        "primary": "ds_kpi_xff_gaps"
+      },
+      "context": {
+        "extractColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('NeedsExtractionHosts') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(extractColors)",
+        "majorFontSize": 34,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_kpi_missing_auditd": {
+      "type": "splunk.singlevalue",
+      "title": "Linux Web Missing auditd",
+      "description": "Linux web hosts reporting access logs without linux_audit SYSCALL coverage.",
+      "dataSources": {
+        "primary": "ds_kpi_auditd_gaps"
+      },
+      "context": {
+        "missingAuditColors": [
+          { "value": "#1E8449", "to": 1 },
+          { "value": "#E67E22", "from": 1, "to": 4 },
+          { "value": "#C0392B", "from": 4 }
+        ]
+      },
+      "options": {
+        "majorValue": "> primary | seriesByName('MissingAuditdHosts') | lastPoint()",
+        "majorColor": "> majorValue | rangeValue(missingAuditColors)",
+        "majorFontSize": 34,
+        "sparklineDisplay": "off",
+        "trendDisplay": "off"
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_web_coverage_table": {
+      "type": "splunk.table",
+      "title": "Origin Web Log Inventory & Real-IP (XFF) Readiness",
+      "description": "Audits reporting IIS, Nginx/Apache, and container web hosts for X-Forwarded-For visibility.",
+      "dataSources": {
+        "primary": "ds_web_telemetry_coverage"
+      },
+      "options": {
+        "count": 25,
+        "drilldown": "none",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_auditd_coverage_table": {
+      "type": "splunk.table",
+      "title": "Linux Web Server auditd Coverage Gap",
+      "description": "Cross-checks Linux web hosts against linux_audit ingestion to track web_exec rule rollout.",
+      "dataSources": {
+        "primary": "ds_linux_audit_coverage"
+      },
+      "options": {
+        "count": 25,
+        "drilldown": "none",
+        "fontSize": "small",
+        "headerVisibility": "fixed",
+        "rowNumbers": false,
+        "showInternalFields": false,
+        "wrap": false
+      },
+      "showProgressBar": true,
+      "showLastUpdated": true
+    },
+    "viz_playbook": {
+      "type": "splunk.markdown",
+      "options": {
+        "markdown": "### SOC TRIAGE & HARDENING PLAYBOOK (ARTEX / AGENTIC AI)\n- **1. Live Map & Behavioral Triage (Tab 1):** Start with the **Global Cyberthreat Live Map**, **Live Attack Stream**, and **Agentic Behavioral Watch**. Behavioral detection monitors both `EXTERNAL` attackers and `INTERNAL_ENDPOINT` sources (excluding only shared proxy/LB SNAT ranges defined in `artex_shared_proxy_regex`) so compromised internal hosts running ARTEX surface immediately as `CRITICAL [INTERNAL]` while eliminating single-app developer 5xx false positives.\n- **2. Perimeter Exposure & WAF Tightening (Tab 1):** Review **Multi-Vector Perimeter Attackers** alongside the **Passive-Mode Hardening Queue**. Migrate `P1 (SQLi / RFI)` and `P2 (Large File Upload)` applications from `Passive` to `Block` mode after false-positive review.\n- **3. Corroborate Execution vs. Attempt (Tab 2):** Inspect `CRITICAL_ARTEX_NGFW_SIG`, `HOST_EDR_WEB_PROCESS` (`w3wp.exe`, `httpd`, `nginx`, `php-fpm`, `node`, `java`), `Linux auditd` (`web_exec`), and `Unexpected OAST DNS` callbacks to confirm whether exploitation succeeded on the host.\n- **4. Post-Exploitation Pivot:** If host compromise or webshell activity is confirmed, immediately pivot to Active Directory, ADCS, Kerberos, and endpoint management monitoring — agentic frameworks escalate from web foothold to credential harvesting and lateral movement within minutes.\n- **Reset Filters:** Set `Target App / Host / Domain` = `*`, `Source IP` = `*`, and `WAF Enforcement` = `All Modes`, then click **Apply**."
+      }
+    }
+  },
+  "layout": {
+    "globalInputs": [
+      "input_time_range",
+      "input_app",
+      "input_source",
+      "input_waf_mode"
+    ],
+    "options": {
+      "submitButton": true,
+      "submitOnDashboardLoad": true
+    },
+    "layoutDefinitions": {
+      "layout_1": {
+        "type": "grid",
+        "options": {
+          "width": 1200,
+          "height": 2360
+        },
+        "structure": [
+          {
+            "item": "viz_header",
+            "type": "block",
+            "position": { "x": 0, "y": 0, "w": 1200, "h": 90 }
+          },
+          {
+            "item": "viz_kpi_behavioral_ips",
+            "type": "block",
+            "position": { "x": 0, "y": 90, "w": 240, "h": 135 }
+          },
+          {
+            "item": "viz_kpi_agentic_ips",
+            "type": "block",
+            "position": { "x": 240, "y": 90, "w": 240, "h": 135 }
+          },
+          {
+            "item": "viz_kpi_passive_hits",
+            "type": "block",
+            "position": { "x": 480, "y": 90, "w": 240, "h": 135 }
+          },
+          {
+            "item": "viz_kpi_geo_countries",
+            "type": "block",
+            "position": { "x": 720, "y": 90, "w": 240, "h": 135 }
+          },
+          {
+            "item": "viz_kpi_oast_dns",
+            "type": "block",
+            "position": { "x": 960, "y": 90, "w": 240, "h": 135 }
+          },
+          {
+            "item": "viz_live_threat_map",
+            "type": "block",
+            "position": { "x": 0, "y": 225, "w": 760, "h": 470 }
+          },
+          {
+            "item": "viz_live_threat_feed",
+            "type": "block",
+            "position": { "x": 760, "y": 225, "w": 440, "h": 470 }
+          },
+          {
+            "item": "viz_country_choropleth",
+            "type": "block",
+            "position": { "x": 0, "y": 695, "w": 560, "h": 350 }
+          },
+          {
+            "item": "viz_waf_technique_timeline",
+            "type": "block",
+            "position": { "x": 560, "y": 695, "w": 640, "h": 350 }
+          },
+          {
+            "item": "viz_agentic_behavioral_table",
+            "type": "block",
+            "position": { "x": 0, "y": 1045, "w": 1200, "h": 410 }
+          },
+          {
+            "item": "viz_suspect_ips_table",
+            "type": "block",
+            "position": { "x": 0, "y": 1455, "w": 740, "h": 420 }
+          },
+          {
+            "item": "viz_waf_passive_vs_block",
+            "type": "block",
+            "position": { "x": 740, "y": 1455, "w": 460, "h": 420 }
+          },
+          {
+            "item": "viz_passive_apps_table",
+            "type": "block",
+            "position": { "x": 0, "y": 1875, "w": 1200, "h": 460 }
+          }
+        ]
+      },
+      "layout_corroboration": {
+        "type": "grid",
+        "options": {
+          "width": 1200,
+          "height": 1460
+        },
+        "structure": [
+          {
+            "item": "viz_corrob_header",
+            "type": "block",
+            "position": { "x": 0, "y": 0, "w": 1200, "h": 95 }
+          },
+          {
+            "item": "viz_kpi_artex_ngfw",
+            "type": "block",
+            "position": { "x": 0, "y": 95, "w": 400, "h": 130 }
+          },
+          {
+            "item": "viz_kpi_edr_webproc",
+            "type": "block",
+            "position": { "x": 400, "y": 95, "w": 400, "h": 130 }
+          },
+          {
+            "item": "viz_kpi_auditd_exec",
+            "type": "block",
+            "position": { "x": 800, "y": 95, "w": 400, "h": 130 }
+          },
+          {
+            "item": "viz_edr_web_table",
+            "type": "block",
+            "position": { "x": 0, "y": 225, "w": 1200, "h": 410 }
+          },
+          {
+            "item": "viz_web_origin_table",
+            "type": "block",
+            "position": { "x": 0, "y": 635, "w": 1200, "h": 410 }
+          },
+          {
+            "item": "viz_linux_audit_table",
+            "type": "block",
+            "position": { "x": 0, "y": 1045, "w": 620, "h": 390 }
+          },
+          {
+            "item": "viz_oast_dns_table",
+            "type": "block",
+            "position": { "x": 620, "y": 1045, "w": 580, "h": 390 }
+          }
+        ]
+      },
+      "layout_readiness": {
+        "type": "grid",
+        "options": {
+          "width": 1200,
+          "height": 1280
+        },
+        "structure": [
+          {
+            "item": "viz_readiness_header",
+            "type": "block",
+            "position": { "x": 0, "y": 0, "w": 1200, "h": 115 }
+          },
+          {
+            "item": "viz_kpi_snat_only",
+            "type": "block",
+            "position": { "x": 0, "y": 115, "w": 400, "h": 130 }
+          },
+          {
+            "item": "viz_kpi_needs_extract",
+            "type": "block",
+            "position": { "x": 400, "y": 115, "w": 400, "h": 130 }
+          },
+          {
+            "item": "viz_kpi_missing_auditd",
+            "type": "block",
+            "position": { "x": 800, "y": 115, "w": 400, "h": 130 }
+          },
+          {
+            "item": "viz_web_coverage_table",
+            "type": "block",
+            "position": { "x": 0, "y": 245, "w": 640, "h": 720 }
+          },
+          {
+            "item": "viz_auditd_coverage_table",
+            "type": "block",
+            "position": { "x": 640, "y": 245, "w": 560, "h": 720 }
+          },
+          {
+            "item": "viz_playbook",
+            "type": "block",
+            "position": { "x": 0, "y": 965, "w": 1200, "h": 295 }
+          }
+        ]
+      }
+    },
+    "tabs": {
+      "items": [
+        {
+          "layoutId": "layout_1",
+          "label": "Live Threat Map & Command"
+        },
+        {
+          "layoutId": "layout_corroboration",
+          "label": "Execution Corroboration & NGFW"
+        },
+        {
+          "layoutId": "layout_readiness",
+          "label": "Telemetry Readiness & Playbook"
+        }
+      ]
+    }
+  }
+}

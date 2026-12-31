@@ -1,0 +1,20 @@
+# Local generated lab logs
+lab/output/
+*.log
+*.jsonl
+*.csv
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+
+# Local Splunk overrides / secrets (never commit credentials or tokens)
+local/
+*.env
+*.token
+*.key
+*.pem
