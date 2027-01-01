@@ -29,7 +29,8 @@ Splunk's built-in `access_combined` extraction returned **`NULL`** for `clientip
 Meanwhile, other servers behind the same Load Balancer logged *only* the LB SNAT IP (`10.250.0.10`) with no `X-Forwarded-For` header at all, causing naive User-Agent rotation rules (`dc(useragent) > 50 by clientip`) to false-positive constantly on the Load Balancer IP.
 
 **Fix implemented:**
-- **Short-term SIEM resilience:** Built inline `rex` raw-log extraction into all SPL queries plus `hardening/splunk-props/props.conf`, and avoided Splunk's `tostring(null())` trap (which returns the non-null string `"Null"` and breaks `coalesce()`!).
+- **Right-to-Left Trusted-Hop XFF Extraction (Anti-Spoofing):** Always capture the full `X-Forwarded-For` chain and peel trusted proxies/WAF/LB CIDRs (`artex_shared_proxy_regex`) from **right to left** (`mvmap(...)` + `mvindex(untrusted_xff, -1)`). Never extract the leftmost XFF entry — an attacker can forge `X-Forwarded-For: 10.0.0.5` to spoof `INTERNAL_ENDPOINT` or rotate fake leftmost IPs to evade per-IP thresholds.
+- **Short-term SIEM resilience:** Built inline right-to-left `rex` + `mvmap` extraction into all SPL queries plus `hardening/splunk-props/props.conf`, and avoided Splunk's `tostring(null())` trap (which returns the non-null string `"Null"` and breaks `coalesce()`!).
 - **Long-term governance:** Added Tab 3 (`Origin Web Real-IP (XFF) Readiness`) to audit every reporting web host into `DIRECT_OR_EXTRACTED_IP`, `XFF_IN_RAW_NEEDS_EXTRACTION`, or `GAP: LB_SNAT_ONLY (NO XFF)`, paired with Nginx/Apache/IIS configuration standards in `hardening/web-logging-xff-standard.md`.
 
 ---

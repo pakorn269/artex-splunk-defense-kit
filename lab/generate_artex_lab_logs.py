@@ -71,19 +71,32 @@ def main() -> None:
         ts = now - timedelta(minutes=rng.randint(5, 180), seconds=rng.randint(0, 59))
         ua = artex_uas[idx % len(artex_uas)]
         status = 404 if idx % 5 != 0 else 403
-        # Deliberately emit LB-prefixed multi-IP XFF line to test resilient rex parsing
+        # Deliberately include spoofed leftmost XFF headers (10.0.0.5 / evil.example)
+        # on a subset of rows to prove right-to-left peeling resolves 198.51.100.42
+        # and NEVER misclassifies the attacker as INTERNAL_ENDPOINT!
+        if idx % 7 == 0:
+            xff_header = f"10.0.0.5, {ext_attacker}, {waf_egress}"
+        elif idx % 11 == 0:
+            xff_header = f"spoofed.example, {lb_snat}, {ext_attacker}, {waf_egress}"
+        else:
+            xff_header = f"{ext_attacker}, {waf_egress}"
         web_lines.append(
-            f'{lb_snat} 443 {ext_attacker}, {waf_egress} - - [{apache_ts(ts)}] '
+            f'{lb_snat} 443 {xff_header} - - [{apache_ts(ts)}] '
             f'"GET {path} HTTP/1.1" {status} {rng.randint(400, 9800)} "-" "{ua}"'
         )
 
-    # Explicit ARTEX retest verification UA on K8s Ingress
+    # Explicit ARTEX retest verification UA on K8s Ingress (including leftmost XFF spoof!)
     for idx in range(8):
         ts = now - timedelta(minutes=rng.randint(10, 90), seconds=idx * 4)
+        k8s_xff = (
+            f"10.0.0.5, {ext_attacker}, 172.16.254.10"
+            if idx % 2 == 0
+            else f"{ext_attacker}, 172.16.254.10"
+        )
         k8s_lines.append(json.dumps({
             "time": iso_utc(ts),
-            "remote_addr": ext_attacker,
-            "x_forwarded_for": f"{ext_attacker}, 172.16.254.10",
+            "remote_addr": "172.16.254.10",
+            "x_forwarded_for": k8s_xff,
             "method": "GET",
             "domain": "api.example.com",
             "path": f"/api/v1/orders/lookup-{idx}",
@@ -272,6 +285,7 @@ def main() -> None:
 
     print("\nValidation checklist once ingested into Splunk:")
     print("  [TP] 198.51.100.42 -> Tab 1 CRITICAL External Agentic Mix + Tab 2 ARTEX_Retest_UA & NGFW sig")
+    print("  [TN] 10.0.0.5      -> Spoofed leftmost XFF by 198.51.100.42 MUST be stripped (never INTERNAL_ENDPOINT)")
     print("  [TP] 10.99.0.50    -> Tab 1 CRITICAL [INTERNAL] Compromised Endpoint + OAST DNS a1b2c3.oast.online")
     print("  [TN] 10.99.0.77    -> Excluded from Tab 1 Behavioral (benign developer LLM 5xx noise)")
     print("  [TP] 192.0.2.88    -> Tab 1 Multi-Vector WAF Attacker + P1/P2 Passive Hardening Queue")

@@ -12,7 +12,7 @@ This creates six log files using RFC 5737 / RFC 2606 documentation IPs and domai
 
 | Scenario | Test IP / Entity | Expected Dashboard & Alert Behavior |
 |---|---|---|
-| **A. External ARTEX WAF-Bypass** | `198.51.100.42` | Triggers `ARTEX-01` & Tab 1 `CRITICAL: Agentic Mix` (despite broken XFF-prefixed `access_combined` format), plus `ARTEX-05` (`ARTEX_Retest_UA` & `NGFW_ARTEX_SIGNATURE`) |
+| **A. External ARTEX WAF-Bypass (+ XFF Spoof Test)** | `198.51.100.42` *(forging `10.0.0.5` & `spoofed.example`)* | Triggers `ARTEX-01` & Tab 1 `CRITICAL: Agentic Mix` as `EXTERNAL` — forged leftmost `10.0.0.5` is stripped by right-to-left XFF peeling and **must NOT** appear as `INTERNAL_ENDPOINT` |
 | **B. Compromised Internal Endpoint** | `10.99.0.50` | Triggers `ARTEX-01` & Tab 1 **`CRITICAL [INTERNAL]: Potential Compromised Endpoint / ARTEX`** + `ARTEX-03` (`a1b2c3.oast.online`) |
 | **C. Benign Internal Dev (FP Test)** | `10.99.0.77` | **Must NOT trigger** `ARTEX-01` / Tab 1 (simulates a developer hitting an internal LLM gateway with Edge + `Python-urllib` experiencing backend 500s across 7 URIs) |
 | **D. Edge WAF Multi-Vector + Passive** | `192.0.2.88` | Triggers `ARTEX-02` & populates Tab 1 Multi-Vector WAF table + P1/P2 Passive Hardening Queue |

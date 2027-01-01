@@ -24,7 +24,10 @@ Instead, `ARTEX-01`:
 - Keeps every real internal client/VPN IP monitored and explicitly labels `Zone = INTERNAL_ENDPOINT` vs. `EXTERNAL`.
 - Prevents single-app developer false positives (e.g., an engineer using browser + Python/Node AI CLI tools against an internal LLM gateway that returns intermittent HTTP `500`s) by requiring **recon breadth** (`UniqueURIs >= 25` or `HTTP 404 + 401/403 >= 30`), while still firing on **1 hit** for explicit offensive/retest UAs (`retest-verification`, `nuclei`, `sqlmap`, `ffuf`, `gobuster`, `feroxbuster`).
 
-### 2. Strict Word-Boundary Regexes (`ARTEX-05`)
+### 2. Right-to-Left Trusted-Hop XFF Extraction (Anti-Spoofing)
+Attackers routinely inject forged `X-Forwarded-For` headers (e.g., `X-Forwarded-For: 10.0.0.5` to spoof an internal IP, or rotating random leftmost IPs to evade per-IP thresholds). Both `ARTEX-01`, `ARTEX-05`, and the dashboard capture the **entire** XFF hop list, strip trusted proxies/LBs/Cloud WAF egress CIDRs (`artex_shared_proxy_regex`) via `mvmap()`, and select the **rightmost untrusted hop** (`mvindex(untrusted_xff, -1)`). Be sure to include your Cloud WAF/CDN egress CIDRs alongside your LB/K8s NAT ranges in `detections/macros.conf`.
+
+### 3. Strict Word-Boundary Regexes (`ARTEX-05`)
 Naive substring matching on `artex` or `oast.` generates massive false-positive floods on production web/NGFW logs (for example: `/images/cookie-toast.png`, `/page_cleartext.php`, or domain alerts like `startex-demo.example`). Every signature in this kit enforces strict boundaries (`(?i)(^|[^a-z])artex\b` and `\.oast\.(pro|live|site|online|fun|me)`).
 
 ### 3. Mandatory Host-Side User Attribution Guardrail (`ARTEX-04`)
